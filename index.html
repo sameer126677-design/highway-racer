@@ -16,6 +16,12 @@ html,body{
 *{box-sizing:border-box}
 canvas{display:block}
 #stage{position:fixed;left:50%;top:50%;overflow:hidden;background:#000}
+#speed-fx{
+  position:absolute;inset:0;pointer-events:none;z-index:8;opacity:0;
+  background:radial-gradient(ellipse at center,transparent 48%,rgba(0,240,255,.18) 82%,rgba(255,43,214,.32) 100%);
+  transition:opacity .15s;
+}
+#speed-lines{position:absolute;inset:0;pointer-events:none;z-index:7;opacity:0}
 
 /* HUD */
 #hud{
@@ -191,6 +197,8 @@ input[type=range]{width:100%;accent-color:#00f0ff}
 </head>
 <body>
 <div id="stage">
+  <canvas id="speed-lines"></canvas>
+  <div id="speed-fx"></div>
   <div id="hud">
     <div class="hud-box">
       <span id="spd" class="hud-val">0 km/h</span>
@@ -552,11 +560,16 @@ SaveManager.load();
    ========================================================================== */
 const AudioManager = {
   audio: null,
+  buffers: {},
+  loaded: false,
   beat: 0,
   beatT: 0,
   sirenT: 0,
+  screechT: 0,
+  lastAlert: 0,
   BASS: [55, 55, 82.4, 55, 65.4, 65.4, 98, 73.4],
   LEAD: [440, 0, 523, 0, 659, 587, 0, 523],
+  SFX_FILES: ['nitro', 'crash', 'coin', 'screech', 'siren', 'jump', 'nearmiss', 'vo_go', 'vo_nitro', 'vo_police', 'vo_victory', 'vo_busted'],
   init() {
     if (this.audio) {
       if (this.audio.ctx.state === 'suspended') this.audio.ctx.resume();
@@ -575,6 +588,34 @@ const AudioManager = {
     noiseSrc.buffer = buf; noiseSrc.loop = true; band.type = 'bandpass'; band.frequency.value = 900; band.Q.value = 0.6;
     noiseSrc.connect(band); band.connect(wind); wind.connect(ctx.destination); noiseSrc.start();
     this.audio = { ctx, gain, low, wind, a: osc('sawtooth'), b: osc('square') };
+    this.preloadClips();
+  },
+  preloadClips() {
+    if (this.loaded || !this.audio) return;
+    this.loaded = true;
+    const ctx = this.audio.ctx;
+    this.SFX_FILES.forEach(name => {
+      fetch(`sfx/${name}.mp3`)
+        .then(r => r.ok ? r.arrayBuffer() : null)
+        .then(ab => ab ? ctx.decodeAudioData(ab) : null)
+        .then(buf => { if (buf) this.buffers[name] = buf; })
+        .catch(() => {});
+    });
+  },
+  playClip(name, vol = 0.85, rate = 1.0) {
+    if (!this.audio) return false;
+    const buf = this.buffers[name];
+    if (!buf) return false;
+    const sv = this.getSfxVol();
+    if (sv <= 0.01) return true;
+    const src = this.audio.ctx.createBufferSource();
+    const g = this.audio.ctx.createGain();
+    src.buffer = buf;
+    src.playbackRate.value = rate;
+    g.gain.value = vol * sv;
+    src.connect(g); g.connect(this.audio.ctx.destination);
+    src.start();
+    return true;
   },
   getSfxVol() {
     const s = SaveManager.data.settings;
@@ -594,14 +635,22 @@ const AudioManager = {
     g.gain.exponentialRampToValueAtTime(0.001, t + len);
     o.connect(g); g.connect(c.destination); o.start(t); o.stop(t + len);
   },
-  sfxCoin() { this.tone(1320, 0.11, 'sine', 0.14); },
-  sfxNearMiss() { this.tone(540, 0.09, 'triangle', 0.12); },
-  sfxNitro() { this.tone(220, 0.35, 'sawtooth', 0.16); this.tone(440, 0.35, 'sine', 0.12); },
-  sfxCrash() { this.tone(70, 0.5, 'sawtooth', 0.35); this.tone(45, 0.6, 'square', 0.25); this.tone(190, 0.15, 'square', 0.15); },
-  sfxJump() { this.tone(330, 0.14, 'sine', 0.15); this.tone(660, 0.22, 'triangle', 0.12); },
+  sfxCoin() { if (!this.playClip('coin', 0.65)) this.tone(1320, 0.11, 'sine', 0.14); },
+  sfxNearMiss() { if (!this.playClip('nearmiss', 0.7)) this.tone(540, 0.09, 'triangle', 0.12); },
+  sfxNitro() {
+    if (!this.playClip('nitro', 0.85)) { this.tone(220, 0.35, 'sawtooth', 0.16); this.tone(440, 0.35, 'sine', 0.12); }
+    setTimeout(() => this.playClip('vo_nitro', 0.75), 180);
+  },
+  sfxCrash() { if (!this.playClip('crash', 0.95)) { this.tone(70, 0.5, 'sawtooth', 0.35); this.tone(45, 0.6, 'square', 0.25); this.tone(190, 0.15, 'square', 0.15); } },
+  sfxJump() { if (!this.playClip('jump', 0.85)) { this.tone(330, 0.14, 'sine', 0.15); this.tone(660, 0.22, 'triangle', 0.12); } },
+  sfxScreech() { if (this.screechT <= 0) { this.screechT = 1.1; this.playClip('screech', 0.45); } },
+  sfxGo() { this.playClip('vo_go', 0.85); },
+  sfxVictory() { this.playClip('vo_victory', 0.9); },
+  sfxBusted() { this.playClip('vo_busted', 0.9); },
   sfxClick() { this.tone(720, 0.05, 'sine', 0.08); },
-  update(dt, racing, speed, boost, policeAlert) {
+  update(dt, racing, speed, boost, policeAlert, brake, steer) {
     if (!this.audio) return;
+    this.screechT = Math.max(0, this.screechT - dt);
     const t = this.audio.ctx.currentTime;
     const sv = this.getSfxVol();
     const rev = racing ? 55 + ((speed * 3) % 70) + speed * 0.7 : 45;
@@ -611,7 +660,12 @@ const AudioManager = {
     this.audio.gain.gain.setTargetAtTime(racing ? 0.07 * sv : 0, t, 0.15);
     this.audio.wind.gain.setTargetAtTime(racing ? (boost > 0 ? 0.22 : speed * 0.0006) * sv : 0, t, 0.1);
 
-    if (!racing) return;
+    if (!racing) { this.lastAlert = 0; return; }
+    if ((brake || Math.abs(steer) > 0.8) && speed > 55) this.sfxScreech();
+
+    if (policeAlert >= 2 && this.lastAlert < 2) this.playClip('vo_police', 0.85);
+    this.lastAlert = policeAlert;
+
     this.beatT -= dt;
     if (this.beatT <= 0) {
       this.beatT += 0.21;
@@ -623,8 +677,8 @@ const AudioManager = {
     if (policeAlert >= 2) {
       this.sirenT -= dt;
       if (this.sirenT <= 0) {
-        this.sirenT = policeAlert >= 3 ? 0.38 : 0.6;
-        this.tone(this.beat % 2 ? 780 : 590, 0.22, 'sine', 0.07);
+        this.sirenT = policeAlert >= 3 ? 1.8 : 2.4;
+        if (!this.playClip('siren', 0.45)) this.tone(this.beat % 2 ? 780 : 590, 0.22, 'sine', 0.07);
       }
     }
   }
@@ -703,6 +757,17 @@ S.add(moon);
 
 const moving = [];
 for (let i = 0; i < 60; i++) for (const x of [-3.5, 0, 3.5]) moving.push(box(0.15, 0.02, 2.5, basic('#d8d8ff'), x, 0.02, -i * 8));
+// Glowing highway cat-eye lane reflectors
+const studM = basic('#00f0ff');
+for (let i = 0; i < 40; i++) for (const x of [-3.5, 3.5]) moving.push(box(0.12, 0.04, 0.22, studM, x, 0.03, -i * 12 - 4));
+// Distant city skyline silhouette
+const skyM = basic('#0d122b'), skyWinM = basic('#ff2bd6');
+for (let i = -8; i <= 8; i++) {
+  if (Math.abs(i) < 2) continue;
+  const sh = 18 + Math.abs(Math.sin(i * 1.7)) * 34;
+  const sb = box(14, sh, 8, skyM, i * 16, sh / 2 - 1, -290 - (i % 3) * 14);
+  if (i % 2 === 0) box(10, 0.5, 0.2, skyWinM, 0, sh * 0.35, 4.1, sb);
+}
 
 function windows(col) {
   const c = document.createElement('canvas'); c.width = 128; c.height = 256; const g = c.getContext('2d');
@@ -790,7 +855,7 @@ function car(color, mod = null) {
     box(0.28, 0.12, 0.14, basic('#ffe48a'), -0.4, 1.8, -0.25, body);
     box(0.28, 0.12, 0.14, basic('#ffe48a'), 0.4, 1.8, -0.25, body);
   }
-  const u = glow(color, 4.5, 6.5); u.position.y = 0.04; u.visible = false; g.add(u);
+  const u = glow(color, 4.5, 6.5); u.position.y = 0.04; u.visible = false; g.add(u); g.userData.underglow = u;
   S.add(g);
   return g;
 }
@@ -1161,9 +1226,10 @@ const GarageManager = {
     me.traverse(o => {
       if (o.isMesh && !o.material.transparent) {
         o.castShadow = true;
-        if (o.material.clearcoat) o.material.envMapIntensity = 0.7;
+        if (o.material.clearcoat) o.material.envMapIntensity = 0.85;
       }
     });
+    if (me.userData.underglow) me.userData.underglow.visible = true;
   },
   buyOrSelectCar(idx) {
     const def = CONFIG.CARS[idx], d = SaveManager.data;
@@ -1729,6 +1795,8 @@ const GameManager = {
     if (won && RivalManager.active && RivalManager.getRank(this.dist) === 1) {
       d.stats.racesWon++;
     }
+    if (won) AudioManager.sfxVictory();
+    else if (PoliceManager.gap <= 0) AudioManager.sfxBusted();
     SaveManager.save();
     MissionManager.checkAll();
     UIManager.showFinish(title, sub, bonusCoins);
@@ -1744,6 +1812,7 @@ const GameManager = {
       if (now !== before) {
         this.say(now > 0 ? String(now) : 'GO!');
         AudioManager.tone(now > 0 ? 440 : 880, 0.25, 'square', 0.12);
+        if (now <= 0) AudioManager.sfxGo();
       }
       if (this.count <= 0) {
         this.state = 'RACING';
@@ -2350,6 +2419,33 @@ function updateVisuals(dt) {
 
   GameManager.popT -= dt;
   $('pop').style.opacity = Math.max(0, GameManager.popT);
+
+  // Speed-lines & Nitro edge glow
+  const sl = $('speed-lines'), sfxEl = $('speed-fx');
+  const fastRatio = racing ? clamp((speed - 65) / 55, 0, 1) : 0;
+  const nitroRatio = racing && GameManager.boost > 0 ? 1 : fastRatio * 0.45;
+  sfxEl.style.opacity = nitroRatio;
+  sl.style.opacity = fastRatio > 0.05 || (racing && GameManager.boost > 0) ? 0.65 : 0;
+  if (sl.style.opacity > 0) {
+    if (sl.width !== W || sl.height !== H) { sl.width = W; sl.height = H; }
+    const ctx2 = sl.getContext('2d');
+    ctx2.clearRect(0, 0, W, H);
+    ctx2.strokeStyle = GameManager.boost > 0 ? 'rgba(0,240,255,0.45)' : 'rgba(255,255,255,0.28)';
+    ctx2.lineWidth = 2;
+    const cx = W / 2, cy = H / 2;
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * 6.283 + time * 3.5;
+      const r1 = Math.min(W, H) * (0.36 + ((i * 7) % 5) * 0.03);
+      const r2 = r1 + (GameManager.boost > 0 ? 95 : 55);
+      ctx2.beginPath();
+      ctx2.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+      ctx2.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+      ctx2.stroke();
+    }
+  }
+  if (me.userData.underglow) {
+    me.userData.underglow.material.opacity = racing && GameManager.boost > 0 ? 0.9 : 0.45;
+  }
 }
 
 // Lifecycle listeners
@@ -2373,7 +2469,8 @@ function loop() {
   requestAnimationFrame(loop);
   const dt = Math.min(clock.getDelta(), 0.05);
   GameManager.update(dt);
-  AudioManager.update(dt, GameManager.state === 'RACING', GameManager.speed, GameManager.boost, PoliceManager.alert);
+  const { steer, brake } = InputManager.read();
+  AudioManager.update(dt, GameManager.state === 'RACING', GameManager.speed, GameManager.boost, PoliceManager.alert, brake, steer);
   updateVisuals(dt);
   UIManager.updateHUD();
   fx.render();
