@@ -563,6 +563,9 @@ const AudioManager = {
   audio: null,
   buffers: {},
   loaded: false,
+  engineSrc: null,
+  engineGain: null,
+  engineFilter: null,
   beat: 0,
   beatT: 0,
   sirenT: 0,
@@ -570,7 +573,11 @@ const AudioManager = {
   lastAlert: 0,
   BASS: [55, 55, 82.4, 55, 65.4, 65.4, 98, 73.4],
   LEAD: [440, 0, 523, 0, 659, 587, 0, 523],
-  SFX_FILES: ['nitro', 'crash', 'coin', 'screech', 'siren', 'jump', 'nearmiss', 'vo_go', 'vo_nitro', 'vo_police', 'vo_victory', 'vo_busted'],
+  SFX_FILES: [
+    'engine_loop', 'nitro', 'crash', 'coin', 'screech', 'siren', 'jump', 'nearmiss',
+    'ui_click', 'ui_buy', 'countdown', 'shield', 'magnet', 'checkpoint',
+    'vo_go', 'vo_nitro', 'vo_police', 'vo_victory', 'vo_busted'
+  ],
   init() {
     if (this.audio) {
       if (this.audio.ctx.state === 'suspended') this.audio.ctx.resume();
@@ -581,14 +588,15 @@ const AudioManager = {
     const ctx = new AC();
     const gain = ctx.createGain(), low = ctx.createBiquadFilter(), wind = ctx.createGain();
     gain.gain.value = 0; wind.gain.value = 0;
+    low.type = 'lowpass'; low.frequency.value = 320;
     const osc = type => { const o = ctx.createOscillator(); o.type = type; o.connect(low); o.start(); return o; };
     low.connect(gain); gain.connect(ctx.destination);
     const buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), data = buf.getChannelData(0);
     for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
     const noiseSrc = ctx.createBufferSource(), band = ctx.createBiquadFilter();
-    noiseSrc.buffer = buf; noiseSrc.loop = true; band.type = 'bandpass'; band.frequency.value = 900; band.Q.value = 0.6;
+    noiseSrc.buffer = buf; noiseSrc.loop = true; band.type = 'bandpass'; band.frequency.value = 750; band.Q.value = 0.7;
     noiseSrc.connect(band); band.connect(wind); wind.connect(ctx.destination); noiseSrc.start();
-    this.audio = { ctx, gain, low, wind, a: osc('sawtooth'), b: osc('square') };
+    this.audio = { ctx, gain, low, wind, a: osc('triangle'), b: osc('sine') };
     this.preloadClips();
   },
   preloadClips() {
@@ -599,11 +607,28 @@ const AudioManager = {
       fetch(`sfx/${name}.mp3`)
         .then(r => r.ok ? r.arrayBuffer() : null)
         .then(ab => ab ? ctx.decodeAudioData(ab) : null)
-        .then(buf => { if (buf) this.buffers[name] = buf; })
+        .then(buf => {
+          if (!buf) return;
+          this.buffers[name] = buf;
+          if (name === 'engine_loop') this.startEngineLoop(buf);
+        })
         .catch(() => {});
     });
   },
-  playClip(name, vol = 0.85, rate = 1.0) {
+  startEngineLoop(buf) {
+    if (!this.audio || this.engineSrc) return;
+    const ctx = this.audio.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = buf; src.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass'; filter.frequency.value = 900;
+    const g = ctx.createGain();
+    g.gain.value = 0;
+    src.connect(filter); filter.connect(g); g.connect(ctx.destination);
+    src.start();
+    this.engineSrc = src; this.engineFilter = filter; this.engineGain = g;
+  },
+  playClip(name, vol = 0.8, rate = 1.0) {
     if (!this.audio) return false;
     const buf = this.buffers[name];
     if (!buf) return false;
@@ -631,55 +656,70 @@ const AudioManager = {
     const mult = isMusic ? this.getMusVol() : this.getSfxVol();
     if (mult <= 0.01) return;
     const c = this.audio.ctx, o = c.createOscillator(), g = c.createGain(), t = c.currentTime;
-    o.type = type; o.frequency.value = freq;
-    g.gain.setValueAtTime(Math.max(0.001, vol * mult), t);
+    o.type = type === 'square' ? 'triangle' : type; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.001, t);
+    g.gain.linearRampToValueAtTime(Math.max(0.001, vol * mult), t + 0.015);
     g.gain.exponentialRampToValueAtTime(0.001, t + len);
     o.connect(g); g.connect(c.destination); o.start(t); o.stop(t + len);
   },
-  sfxCoin() { if (!this.playClip('coin', 0.65)) this.tone(1320, 0.11, 'sine', 0.14); },
-  sfxNearMiss() { if (!this.playClip('nearmiss', 0.7)) this.tone(540, 0.09, 'triangle', 0.12); },
+  sfxCoin() { if (!this.playClip('coin', 0.55, 0.96 + Math.random() * 0.08)) this.tone(1320, 0.11, 'sine', 0.1); },
+  sfxNearMiss() { if (!this.playClip('nearmiss', 0.6)) this.tone(540, 0.09, 'sine', 0.09); },
   sfxNitro() {
-    if (!this.playClip('nitro', 0.85)) { this.tone(220, 0.35, 'sawtooth', 0.16); this.tone(440, 0.35, 'sine', 0.12); }
-    setTimeout(() => this.playClip('vo_nitro', 0.75), 180);
+    if (!this.playClip('nitro', 0.72)) this.tone(240, 0.35, 'triangle', 0.12);
+    setTimeout(() => this.playClip('vo_nitro', 0.68), 180);
   },
-  sfxCrash() { if (!this.playClip('crash', 0.95)) { this.tone(70, 0.5, 'sawtooth', 0.35); this.tone(45, 0.6, 'square', 0.25); this.tone(190, 0.15, 'square', 0.15); } },
-  sfxJump() { if (!this.playClip('jump', 0.85)) { this.tone(330, 0.14, 'sine', 0.15); this.tone(660, 0.22, 'triangle', 0.12); } },
-  sfxScreech() { if (this.screechT <= 0) { this.screechT = 1.1; this.playClip('screech', 0.45); } },
-  sfxGo() { this.playClip('vo_go', 0.85); },
-  sfxVictory() { this.playClip('vo_victory', 0.9); },
-  sfxBusted() { this.playClip('vo_busted', 0.9); },
-  sfxClick() { this.tone(720, 0.05, 'sine', 0.08); },
+  sfxCrash() { if (!this.playClip('crash', 0.85)) { this.tone(70, 0.45, 'triangle', 0.25); this.tone(45, 0.5, 'sine', 0.2); } },
+  sfxJump() { if (!this.playClip('jump', 0.72)) this.tone(330, 0.16, 'sine', 0.11); },
+  sfxScreech() { if (this.screechT <= 0) { this.screechT = 1.2; this.playClip('screech', 0.38); } },
+  sfxShield() { if (!this.playClip('shield', 0.7)) this.tone(660, 0.25, 'sine', 0.12); },
+  sfxMagnet() { if (!this.playClip('magnet', 0.7)) this.tone(880, 0.25, 'sine', 0.12); },
+  sfxCheckpoint() { if (!this.playClip('checkpoint', 0.75)) this.tone(990, 0.25, 'sine', 0.12); },
+  sfxCountdown() { if (!this.playClip('countdown', 0.65)) this.tone(520, 0.18, 'sine', 0.1); },
+  sfxBuy() { if (!this.playClip('ui_buy', 0.7)) this.tone(880, 0.2, 'sine', 0.12); },
+  sfxGo() { this.playClip('vo_go', 0.8); },
+  sfxVictory() { this.playClip('vo_victory', 0.85); },
+  sfxBusted() { this.playClip('vo_busted', 0.85); },
+  sfxClick() { if (!this.playClip('ui_click', 0.45)) this.tone(680, 0.04, 'sine', 0.06); },
   update(dt, racing, speed, boost, policeAlert, brake, steer) {
     if (!this.audio) return;
     this.screechT = Math.max(0, this.screechT - dt);
     const t = this.audio.ctx.currentTime;
     const sv = this.getSfxVol();
-    const rev = racing ? 55 + ((speed * 3) % 70) + speed * 0.7 : 45;
-    this.audio.a.frequency.setTargetAtTime(rev, t, 0.08);
-    this.audio.b.frequency.setTargetAtTime(rev * 0.503, t, 0.08);
-    this.audio.low.frequency.setTargetAtTime(350 + speed * 9, t, 0.1);
-    this.audio.gain.gain.setTargetAtTime(racing ? 0.07 * sv : 0, t, 0.15);
-    this.audio.wind.gain.setTargetAtTime(racing ? (boost > 0 ? 0.22 : speed * 0.0006) * sv : 0, t, 0.1);
+
+    if (this.engineSrc && this.engineGain) {
+      const rate = racing ? clamp(0.72 + (speed / 110) * 1.05 + (boost > 0 ? 0.22 : 0), 0.7, 1.95) : 0.68;
+      this.engineSrc.playbackRate.setTargetAtTime(rate, t, 0.1);
+      this.engineFilter.frequency.setTargetAtTime(racing ? 600 + speed * 14 : 400, t, 0.1);
+      this.engineGain.gain.setTargetAtTime(racing ? 0.36 * sv : 0.04 * sv, t, 0.15);
+      this.audio.gain.gain.setTargetAtTime(0, t, 0.1);
+    } else {
+      const rev = racing ? 55 + ((speed * 3) % 70) + speed * 0.7 : 45;
+      this.audio.a.frequency.setTargetAtTime(rev, t, 0.08);
+      this.audio.b.frequency.setTargetAtTime(rev * 0.503, t, 0.08);
+      this.audio.low.frequency.setTargetAtTime(280 + speed * 7, t, 0.1);
+      this.audio.gain.gain.setTargetAtTime(racing ? 0.05 * sv : 0, t, 0.15);
+    }
+    this.audio.wind.gain.setTargetAtTime(racing ? (boost > 0 ? 0.14 : speed * 0.00045) * sv : 0, t, 0.1);
 
     if (!racing) { this.lastAlert = 0; return; }
-    if ((brake || Math.abs(steer) > 0.8) && speed > 55) this.sfxScreech();
+    if ((brake || Math.abs(steer) > 0.85) && speed > 58) this.sfxScreech();
 
-    if (policeAlert >= 2 && this.lastAlert < 2) this.playClip('vo_police', 0.85);
+    if (policeAlert >= 2 && this.lastAlert < 2) this.playClip('vo_police', 0.8);
     this.lastAlert = policeAlert;
 
     this.beatT -= dt;
     if (this.beatT <= 0) {
-      this.beatT += 0.21;
+      this.beatT += 0.22;
       const n = this.beat++ % 8;
-      this.tone(this.BASS[n], 0.18, 'triangle', 0.11, true);
-      if (this.LEAD[n] && (this.beat >> 5) % 2) this.tone(this.LEAD[n], 0.16, 'square', 0.025, true);
-      if (n % 2 === 0) this.tone(150, 0.07, 'sine', 0.18, true);
+      this.tone(this.BASS[n], 0.18, 'sine', 0.08, true);
+      if (this.LEAD[n] && (this.beat >> 5) % 2) this.tone(this.LEAD[n], 0.16, 'triangle', 0.02, true);
+      if (n % 2 === 0) this.tone(140, 0.06, 'sine', 0.1, true);
     }
     if (policeAlert >= 2) {
       this.sirenT -= dt;
       if (this.sirenT <= 0) {
-        this.sirenT = policeAlert >= 3 ? 1.8 : 2.4;
-        if (!this.playClip('siren', 0.45)) this.tone(this.beat % 2 ? 780 : 590, 0.22, 'sine', 0.07);
+        this.sirenT = policeAlert >= 3 ? 1.9 : 2.5;
+        if (!this.playClip('siren', 0.35)) this.tone(this.beat % 2 ? 780 : 590, 0.22, 'sine', 0.05);
       }
     }
   }
@@ -1154,6 +1194,17 @@ function stepCloud(c, dt, grav) {
 // Nitro fire
 const flameTex = glow('#ffffff', 1, 1).material.map;
 const addMat = (c, o) => new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: o, blending: THREE.AdditiveBlending, depthWrite: false });
+const nitroRing = new THREE.Mesh(
+  new THREE.TorusGeometry(1.2, 0.08, 8, 32),
+  new THREE.MeshBasicMaterial({ color: '#00f0ff', transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
+);
+nitroRing.visible = false;
+S.add(nitroRing);
+const brakeGlow = glow('#ff1020', 4.2, 3.5);
+brakeGlow.position.set(0, 0.05, 2.3);
+brakeGlow.visible = false;
+me.add(brakeGlow);
+let nitroRingT = 0, landingDip = 0;
 const jets = [];
 for (const x of [-0.55, 0.55]) for (const [r, l, c, o] of [[0.17, 1.5, '#ff5a00', 0.75], [0.09, 0.9, '#ffd860', 0.9], [0.05, 0.45, '#7fc4ff', 1]]) {
   const g = new THREE.ConeGeometry(r, l, 14, 1, true); g.rotateX(Math.PI / 2); g.translate(0, 0, l / 2);
@@ -1340,7 +1391,7 @@ const GarageManager = {
       d.garage.selectedCar = idx;
       SaveManager.save();
       this.applyPlayerCar();
-      AudioManager.sfxCoin();
+      AudioManager.sfxBuy();
       UIManager.toast(`Unlocked ${def.name}!`);
       return true;
     }
@@ -1358,7 +1409,7 @@ const GarageManager = {
     upg[key] = lvl + 1;
     d.stats.totalUpgrades = (d.stats.totalUpgrades || 0) + 1;
     SaveManager.save();
-    AudioManager.sfxCoin();
+    AudioManager.sfxBuy();
     MissionManager.checkAll();
     return true;
   }
@@ -1764,6 +1815,10 @@ const GameManager = {
     this.meter = 0;
     SaveManager.data.stats.nitroUses++;
     AudioManager.sfxNitro();
+    nitroRingT = 0.45;
+    nitroRing.position.set(me.position.x, 0.9 + this.playerY, 0.5);
+    nitroRing.scale.setScalar(0.6);
+    nitroRing.visible = true;
     this.say('NITRO!');
   },
   startRace(mode, careerIdx = this.careerIdx) {
@@ -1906,8 +1961,8 @@ const GameManager = {
       const now = Math.ceil(this.count);
       if (now !== before) {
         this.say(now > 0 ? String(now) : 'GO!');
-        AudioManager.tone(now > 0 ? 440 : 880, 0.25, 'square', 0.12);
-        if (now <= 0) AudioManager.sfxGo();
+        if (now > 0) AudioManager.sfxCountdown();
+        else AudioManager.sfxGo();
       }
       if (this.count <= 0) {
         this.state = 'RACING';
@@ -1952,7 +2007,10 @@ const GameManager = {
     if (this.playerY > 0 || this.playerYVel > 0) {
       this.playerY += this.playerYVel * dt;
       this.playerYVel -= 26 * dt;
-      if (this.playerY <= 0) { this.playerY = 0; this.playerYVel = 0; }
+      if (this.playerY <= 0) {
+        this.playerY = 0; this.playerYVel = 0; landingDip = 0.22;
+        emit(sparks, 24, q => Object.assign(q, { x: me.position.x + rnd(1.2), y: 0.25, z: 0.5, vx: rnd(6), vy: 2 + Math.random() * 4, vz: rnd(6), t: 0.45 }));
+      }
     }
     me.position.y = this.playerY;
 
@@ -1986,9 +2044,9 @@ const GameManager = {
       it.m.position.set(it.m.position.x || CONFIG.LANES[i + 1], 1.1, it.z);
       it.m.rotation.y += dt * 3;
       if (Math.abs(it.z) < 2.5 && Math.abs(it.m.position.x - me.position.x) < 1.8) {
-        it.z = 13; AudioManager.tone(660, 0.15, 'triangle', 0.2); AudioManager.tone(990, 0.3, 'triangle', 0.15);
-        if (i === 0) { this.shieldT = 7; this.say('SHIELD!'); }
-        else { this.magnetT = 8; this.say('MAGNET!'); }
+        it.z = 13;
+        if (i === 0) { this.shieldT = 7; AudioManager.sfxShield(); this.say('SHIELD!'); }
+        else { this.magnetT = 8; AudioManager.sfxMagnet(); this.say('MAGNET!'); }
       }
     });
     this.shieldT -= dt; this.magnetT -= dt;
@@ -2020,7 +2078,7 @@ const GameManager = {
       if (this.dist >= this.nextCheckpoint && this.nextCheckpoint < this.GOAL) {
         this.nextCheckpoint += 1000;
         this.timeLeft += 18;
-        AudioManager.sfxCoin();
+        AudioManager.sfxCheckpoint();
         this.say('CHECKPOINT! +18s');
       }
       if (this.timeLeft <= 0) {
@@ -2475,14 +2533,27 @@ function updateVisuals(dt) {
     for (const s of l.tails) { s.visible = night > 0 || hard; s.scale.setScalar(hard ? 1.3 : 0.65); }
   }
 
+  if (nitroRingT > 0) {
+    nitroRingT -= dt;
+    const k = 1 - nitroRingT / 0.45;
+    nitroRing.scale.setScalar(0.6 + k * 4.2);
+    nitroRing.material.opacity = (1 - k) * 0.85;
+    nitroRing.position.z += 12 * dt;
+    if (nitroRingT <= 0) nitroRing.visible = false;
+  }
+  brakeGlow.visible = racing && brake;
+  if (bubble.visible) bubble.rotation.y += dt * 1.8;
+  landingDip = Math.max(0, landingDip - dt * 1.4);
+
   // Body roll, pitch & bounce
   const h = Math.min(dt, 1 / 30);
   const sp = (o, k, target) => { const v = k + 'V'; o[v] = (o[v] || 0) + ((target - (o[k] || 0)) * 90 - (o[v] || 0) * 13) * h; o[k] = (o[k] || 0) + o[v] * h; return o[k]; };
   [me, cop, ...traffic, ...racers.map(o => o.m)].forEach((c, i) => {
     const u = c.userData, b = u.body, mine = c === me;
-    b.rotation.z = sp(u, 'roll', mine ? GameManager.sm * 0.07 : 0);
-    b.rotation.x = sp(u, 'pitch', mine ? (brake ? -0.045 : GameManager.boost > 0 ? 0.04 : 0) : 0);
-    b.position.y = sp(u, 'lift', 0) + (racing ? Math.sin(time * 11 + i * 2) * 0.012 + Math.sin(time * 7 + i) * 0.008 : 0);
+    b.rotation.z = sp(u, 'roll', mine ? GameManager.sm * 0.08 : 0);
+    const airPitch = mine && GameManager.playerY > 0 ? clamp(GameManager.playerYVel * 0.014, -0.18, 0.22) : 0;
+    b.rotation.x = sp(u, 'pitch', mine ? (airPitch || (brake ? -0.05 : GameManager.boost > 0 ? 0.045 : 0)) : 0);
+    b.position.y = sp(u, 'lift', mine ? -landingDip * 0.5 : 0) + (racing ? Math.sin(time * 11 + i * 2) * 0.012 + Math.sin(time * 7 + i) * 0.008 : 0);
     if (mine) for (const w of u.wheels) if (w.position.z < 0) w.rotation.y = -GameManager.sm * 0.38;
   });
 
